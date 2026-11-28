@@ -1,13 +1,50 @@
 import logging
 
 from aiogram import F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 from bot import db
 from bot.vision import analyze_food
 
 router = Router()
+
+# Коефіцієнти активності для формули Міффліна–Сан Жеора
+ACTIVITY = {
+    1: (1.2, "сидячий спосіб життя"),
+    2: (1.375, "легка активність (1–3 тренування на тиждень)"),
+    3: (1.55, "помірна активність (3–5 тренувань)"),
+    4: (1.725, "висока активність (6–7 тренувань)"),
+    5: (1.9, "дуже висока (фізична робота або 2 тренування на день)"),
+}
+
+GOAL_HELP = (
+    "Денна норма рахується за формулою Міффліна–Сан Жеора.\n\n"
+    "Напиши: /goal стать вік зріст вага активність\n"
+    "Приклад: /goal ч 20 180 75 3\n\n"
+    "Стать: ч або ж\n"
+    "Зріст у см, вага в кг\n"
+    "Активність:\n"
+    + "\n".join(f"{k} — {v[1]}" for k, v in ACTIVITY.items())
+)
+
+
+def mifflin_st_jeor(sex: str, age: int, height: float, weight: float, activity: int) -> tuple:
+    """Повертає (базовий обмін, денна норма) за формулою Міффліна–Сан Жеора."""
+    bmr = 10 * weight + 6.25 * height - 5 * age
+    bmr += 5 if sex == "ч" else -161
+    return round(bmr), round(bmr * ACTIVITY[activity][0])
+
+
+def _goal_line(user_id: int, eaten: float) -> str:
+    """Рядок про денну норму: скільки лишилося або на скільки перевищено."""
+    goal = db.get_goal(user_id)
+    if goal is None:
+        return "Порада: розрахуй денну норму командою /goal"
+    left = goal - eaten
+    if left >= 0:
+        return f"Норма {goal} ккал, залишилось {left:.0f} ккал"
+    return f"Норма {goal} ккал, перевищено на {-left:.0f} ккал"
 
 
 @router.message(Command("start"))
@@ -20,7 +57,58 @@ async def cmd_start(message: Message):
 
 @router.message(Command("help"))
 async def cmd_help(message: Message):
-    await message.answer("Сфотографуй тарілку зверху при доброму світлі й надішли сюди.")
+    await message.answer(
+        "Сфотографуй тарілку зверху при доброму світлі й надішли сюди.\n\n"
+        "/today: підсумок за сьогодні\n"
+        "/week: статистика за 7 днів\n"
+        "/goal: розрахувати денну норму калорій\n"
+        "/undo: видалити останній запис"
+    )
+
+
+@router.message(Command("goal"))
+async def cmd_goal(message: Message, command: CommandObject):
+    user_id = message.from_user.id
+    args = command.args.split() if command.args else []
+
+    # /goal без параметрів: показати поточну норму й інструкцію
+    if not args:
+        goal = db.get_goal(user_id)
+        current = f"Твоя денна норма: {goal} ккал.\n\n" if goal else "Норму ще не розраховано.\n\n"
+        await message.answer(current + GOAL_HELP)
+        return
+
+    if len(args) != 5:
+        await message.answer(GOAL_HELP)
+        return
+
+    sex = args[0].lower()
+    try:
+        age = int(args[1])
+        height = float(args[2].replace(",", "."))
+        weight = float(args[3].replace(",", "."))
+        activity = int(args[4])
+    except ValueError:
+        await message.answer("Вік, зріст, вага й активність мають бути числами.\n\n" + GOAL_HELP)
+        return
+    if sex not in ("ч", "ж"):
+        await message.answer("Стать: ч або ж.\n\n" + GOAL_HELP)
+        return
+    if not (10 <= age <= 100 and 100 <= height <= 250 and 30 <= weight <= 300):
+        await message.answer("Перевір дані: вік 10–100, зріст 100–250 см, вага 30–300 кг.")
+        return
+    if activity not in ACTIVITY:
+        await message.answer("Активність: число від 1 до 5.\n\n" + GOAL_HELP)
+        return
+
+    bmr, calories = mifflin_st_jeor(sex, age, height, weight, activity)
+    db.set_goal(user_id, calories)
+    await message.answer(
+        "Розрахунок за формулою Міффліна–Сан Жеора:\n"
+        f"Базовий обмін: {bmr} ккал\n"
+        f"Активність: {ACTIVITY[activity][1]} (×{ACTIVITY[activity][0]})\n\n"
+        f"Твоя денна норма: {calories} ккал. Збережено!"
+    )
 
 
 @router.message(Command("undo"))
@@ -52,14 +140,16 @@ async def cmd_week(message: Message):
 
 @router.message(Command("today"))
 async def cmd_today(message: Message):
-    t = db.get_today_totals(message.from_user.id)
+    user_id = message.from_user.id
+    t = db.get_today_totals(user_id)
     if t["count"] == 0:
-        await message.answer("Сьогодні ще нічого не записано.")
+        await message.answer("Сьогодні ще нічого не записано.\n" + _goal_line(user_id, 0))
         return
     await message.answer(
         f"Сьогодні ({t['count']} прийомів їжі):\n"
         f"{t['calories']:.0f} ккал · Б {t['protein']:.0f} г · "
-        f"Ж {t['fat']:.0f} г · В {t['carbs']:.0f} г"
+        f"Ж {t['fat']:.0f} г · В {t['carbs']:.0f} г\n"
+        + _goal_line(user_id, t["calories"])
     )
 
 
@@ -78,12 +168,14 @@ async def on_photo(message: Message):
         await status.edit_text("Не бачу на фото їжі. Спробуй інше фото.")
         return
 
-    db.add_meal(message.from_user.id, meal)
-    today = db.get_today_totals(message.from_user.id)
+    user_id = message.from_user.id
+    db.add_meal(user_id, meal)
+    today = db.get_today_totals(user_id)
     await status.edit_text(
         f"{meal['dish']} (~{meal['weight_g']} г)\n"
         f"Калорії: {meal['calories']} ккал\n"
         f"Білки: {meal['protein']} г · Жири: {meal['fat']} г · Вуглеводи: {meal['carbs']} г\n\n"
         f"Збережено. Сьогодні разом: {today['calories']:.0f} ккал\n"
+        f"{_goal_line(user_id, today['calories'])}\n"
         "Помилився? /undo"
     )
