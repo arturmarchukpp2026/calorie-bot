@@ -9,7 +9,7 @@ def _connect():
 
 
 def init_db():
-    """Створює таблиці meals і goals, якщо їх ще немає."""
+    """Створює таблиці meals, goals і water, якщо їх ще немає."""
     with _connect() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS meals (
@@ -28,6 +28,14 @@ def init_db():
             CREATE TABLE IF NOT EXISTS goals (
                 user_id INTEGER PRIMARY KEY,
                 calories INTEGER NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS water (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                ml INTEGER NOT NULL,
+                drunk_on TEXT NOT NULL
             )
         """)
 
@@ -108,3 +116,22 @@ def get_goal(user_id: int):
     with _connect() as conn:
         row = conn.execute("SELECT calories FROM goals WHERE user_id = ?", (user_id,)).fetchone()
     return row[0] if row else None
+
+
+def add_water(user_id: int, ml: int):
+    """Додає випиту воду (у мілілітрах) за сьогодні."""
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO water (user_id, ml, drunk_on) VALUES (?, ?, ?)",
+            (user_id, ml, date.today().isoformat()),
+        )
+
+
+def get_today_water(user_id: int) -> int:
+    """Скільки мілілітрів води випито сьогодні."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(ml), 0) FROM water WHERE user_id = ? AND drunk_on = ?",
+            (user_id, date.today().isoformat()),
+        ).fetchone()
+    return row[0]

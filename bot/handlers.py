@@ -28,6 +28,8 @@ GOAL_HELP = (
     + "\n".join(f"{k} — {v[1]}" for k, v in ACTIVITY.items())
 )
 
+WATER_GOAL_ML = 2000  # денна норма води
+
 
 def mifflin_st_jeor(sex: str, age: int, height: float, weight: float, activity: int) -> tuple:
     """Повертає (базовий обмін, денна норма) за формулою Міффліна–Сан Жеора."""
@@ -47,6 +49,12 @@ def _goal_line(user_id: int, eaten: float) -> str:
     return f"Норма {goal} ккал, перевищено на {-left:.0f} ккал"
 
 
+def _water_line(user_id: int) -> str:
+    """Рядок про воду: скільки випито з норми."""
+    drunk = db.get_today_water(user_id)
+    return f"Вода: {drunk} / {WATER_GOAL_ML} мл"
+
+
 @router.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
@@ -62,6 +70,7 @@ async def cmd_help(message: Message):
         "/today: підсумок за сьогодні\n"
         "/week: статистика за 7 днів\n"
         "/goal: розрахувати денну норму калорій\n"
+        "/water 250: додати випиту воду\n"
         "/undo: видалити останній запис"
     )
 
@@ -111,6 +120,30 @@ async def cmd_goal(message: Message, command: CommandObject):
     )
 
 
+@router.message(Command("water"))
+async def cmd_water(message: Message, command: CommandObject):
+    user_id = message.from_user.id
+    prefix = ""
+    if command.args:
+        try:
+            ml = int(command.args.strip())
+        except ValueError:
+            await message.answer("Напиши кількість у мл, наприклад: /water 250")
+            return
+        if not 50 <= ml <= 2000:
+            await message.answer("За раз можна додати від 50 до 2000 мл.")
+            return
+        db.add_water(user_id, ml)
+        prefix = f"Додано {ml} мл.\n"
+    drunk = db.get_today_water(user_id)
+    left = WATER_GOAL_ML - drunk
+    status = f"Залишилось {left} мл." if left > 0 else "Норму води виконано!"
+    await message.answer(
+        f"{prefix}Сьогодні випито: {drunk} / {WATER_GOAL_ML} мл. {status}\n"
+        "Додати склянку: /water 250"
+    )
+
+
 @router.message(Command("undo"))
 async def cmd_undo(message: Message):
     deleted = db.delete_last_meal(message.from_user.id)
@@ -143,13 +176,18 @@ async def cmd_today(message: Message):
     user_id = message.from_user.id
     t = db.get_today_totals(user_id)
     if t["count"] == 0:
-        await message.answer("Сьогодні ще нічого не записано.\n" + _goal_line(user_id, 0))
+        await message.answer(
+            "Сьогодні ще нічого не записано.\n"
+            + _goal_line(user_id, 0) + "\n"
+            + _water_line(user_id)
+        )
         return
     await message.answer(
         f"Сьогодні ({t['count']} прийомів їжі):\n"
         f"{t['calories']:.0f} ккал · Б {t['protein']:.0f} г · "
         f"Ж {t['fat']:.0f} г · В {t['carbs']:.0f} г\n"
-        + _goal_line(user_id, t["calories"])
+        + _goal_line(user_id, t["calories"]) + "\n"
+        + _water_line(user_id)
     )
 
 
