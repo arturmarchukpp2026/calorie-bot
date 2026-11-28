@@ -1,5 +1,5 @@
-from datetime import date, timedelta
 import sqlite3
+from datetime import date, timedelta
 
 DB_PATH = "calories.db"
 
@@ -9,7 +9,7 @@ def _connect():
 
 
 def init_db():
-    """Створює таблицю meals, якщо її ще немає."""
+    """Створює таблиці meals і goals, якщо їх ще немає."""
     with _connect() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS meals (
@@ -22,6 +22,12 @@ def init_db():
                 fat REAL,
                 carbs REAL,
                 eaten_on TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS goals (
+                user_id INTEGER PRIMARY KEY,
+                calories INTEGER NOT NULL
             )
         """)
 
@@ -37,7 +43,8 @@ def delete_last_meal(user_id: int):
             return None
         conn.execute("DELETE FROM meals WHERE id = ?", (row[0],))
     return {"dish": row[1], "calories": row[2] or 0}
-    
+
+
 def add_meal(user_id: int, meal: dict):
     """Зберігає прийом їжі. meal має поля dish, weight_g, calories, protein, fat, carbs."""
     with _connect() as conn:
@@ -56,7 +63,19 @@ def add_meal(user_id: int, meal: dict):
             ),
         )
 
-        
+
+def get_today_totals(user_id: int) -> dict:
+    """Сума КБЖВ і кількість прийомів їжі за сьогодні."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(calories), 0), COALESCE(SUM(protein), 0), "
+            "COALESCE(SUM(fat), 0), COALESCE(SUM(carbs), 0) "
+            "FROM meals WHERE user_id = ? AND eaten_on = ?",
+            (user_id, date.today().isoformat()),
+        ).fetchone()
+    return {"count": row[0], "calories": row[1], "protein": row[2], "fat": row[3], "carbs": row[4]}
+
+
 def get_week_stats(user_id: int) -> list:
     """Підсумки КБЖВ по днях за останні 7 днів (включно з сьогодні)."""
     start = (date.today() - timedelta(days=6)).isoformat()
@@ -73,19 +92,19 @@ def get_week_stats(user_id: int) -> list:
         for r in rows
     ]
 
-def get_today_totals(user_id: int) -> dict:
-    """Повертає кількість прийомів їжі та суму КБЖВ за сьогодні."""
+
+def set_goal(user_id: int, calories: int):
+    """Зберігає або оновлює денну норму калорій користувача."""
     with _connect() as conn:
-        row = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(calories), 0), COALESCE(SUM(protein), 0), "
-            "COALESCE(SUM(fat), 0), COALESCE(SUM(carbs), 0) "
-            "FROM meals WHERE user_id = ? AND eaten_on = ?",
-            (user_id, date.today().isoformat()),
-        ).fetchone()
-    return {
-        "count": row[0],
-        "calories": row[1],
-        "protein": row[2],
-        "fat": row[3],
-        "carbs": row[4],
-    }
+        conn.execute(
+            "INSERT INTO goals (user_id, calories) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET calories = excluded.calories",
+            (user_id, calories),
+        )
+
+
+def get_goal(user_id: int):
+    """Повертає денну норму калорій або None, якщо її не встановлено."""
+    with _connect() as conn:
+        row = conn.execute("SELECT calories FROM goals WHERE user_id = ?", (user_id,)).fetchone()
+    return row[0] if row else None
