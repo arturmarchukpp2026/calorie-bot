@@ -31,6 +31,15 @@ GOAL_HELP = (
 WATER_GOAL_ML = 2000  # денна норма води
 
 
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    """Відмінок за числом: 1 прийом, 2 прийоми, 5 прийомів."""
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
 def mifflin_st_jeor(sex: str, age: int, height: float, weight: float, activity: int) -> tuple:
     """Повертає (базовий обмін, денна норма) за формулою Міффліна–Сан Жеора."""
     bmr = 10 * weight + 6.25 * height - 5 * age
@@ -182,8 +191,9 @@ async def cmd_today(message: Message):
             + _water_line(user_id)
         )
         return
+    meals_word = _plural(t["count"], "прийом", "прийоми", "прийомів")
     await message.answer(
-        f"Сьогодні ({t['count']} прийомів їжі):\n"
+        f"Сьогодні ({t['count']} {meals_word} їжі):\n"
         f"{t['calories']:.0f} ккал · Б {t['protein']:.0f} г · "
         f"Ж {t['fat']:.0f} г · В {t['carbs']:.0f} г\n"
         + _goal_line(user_id, t["calories"]) + "\n"
