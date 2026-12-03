@@ -2,7 +2,16 @@ import logging
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
-from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 
 from bot import db
 from bot.vision import analyze_food, analyze_text
@@ -44,6 +53,14 @@ MENU = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 
+# Страва, яка чекає підтвердження: {user_id: meal}
+pending_meals = {}
+
+
+class EditWeight(StatesGroup):
+    """Стан: бот чекає, поки користувач напише нову вагу."""
+    waiting = State()
+
 
 def _plural(n: int, one: str, few: str, many: str) -> str:
     """Відмінок за числом: 1 прийом, 2 прийоми, 5 прийомів."""
@@ -78,6 +95,32 @@ def _water_line(user_id: int) -> str:
     return f"Вода: {drunk} / {WATER_GOAL_ML} мл"
 
 
+def _meal_text(meal: dict) -> str:
+    """Текст про страву: назва, вага, КБЖВ."""
+    return (
+        f"{meal['dish']} (~{meal['weight_g']} г)\n"
+        f"Калорії: {meal['calories']} ккал\n"
+        f"Білки: {meal['protein']} г · Жири: {meal['fat']} г · Вуглеводи: {meal['carbs']} г"
+    )
+
+
+def _meal_keyboard() -> InlineKeyboardMarkup:
+    """Кнопки під стравою: підтвердити або змінити вагу."""
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Підтвердити", callback_data="meal_ok"),
+        InlineKeyboardButton(text="✏️ Змінити вагу", callback_data="meal_weight"),
+    ]])
+
+
+async def _offer_meal(status: Message, user_id: int, meal: dict):
+    """Показує страву з кнопками, але ще не зберігає її в базу."""
+    pending_meals[user_id] = meal
+    await status.edit_text(
+        _meal_text(meal) + "\n\nЗберегти?",
+        reply_markup=_meal_keyboard(),
+    )
+
+
 @router.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
@@ -92,6 +135,7 @@ async def cmd_help(message: Message):
     await message.answer(
         "Сфотографуй тарілку зверху при доброму світлі й надішли сюди.\n\n"
         "Або напиши текстом: 200 г гречки з куркою\n\n"
+        "Після розпізнавання натисни «Підтвердити» або «Змінити вагу».\n\n"
         "/today: підсумок за сьогодні\n"
         "/week: статистика за 7 днів\n"
         "/goal: розрахувати денну норму калорій\n"
@@ -239,7 +283,7 @@ async def btn_help(message: Message):
 
 
 @router.message(F.photo)
-async def on_photo(message: Message):
+async def on_photo(message: Message, state: FSMContext):
     status = await message.answer("Аналізую фото…")
     file = await message.bot.download(message.photo[-1])  # найбільший розмір
     try:
@@ -253,20 +297,80 @@ async def on_photo(message: Message):
         await status.edit_text("Не бачу на фото їжі. Спробуй інше фото.")
         return
 
-    user_id = message.from_user.id
+    await state.clear()  # скидаємо очікування ваги, якщо воно було
+    await _offer_meal(status, message.from_user.id, meal)
+
+
+# Кнопки «Підтвердити» і «Змінити вагу» під розпізнаною стравою
+@router.callback_query(F.data == "meal_ok")
+async def on_confirm(callback: CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    meal = pending_meals.pop(user_id, None)
+    if meal is None:
+        await callback.answer("Немає страви для збереження.", show_alert=True)
+        return
+
+    await state.clear()
     db.add_meal(user_id, meal)
     today = db.get_today_totals(user_id)
-    await status.edit_text(
-        f"{meal['dish']} (~{meal['weight_g']} г)\n"
-        f"Калорії: {meal['calories']} ккал\n"
-        f"Білки: {meal['protein']} г · Жири: {meal['fat']} г · Вуглеводи: {meal['carbs']} г\n\n"
+    await callback.message.edit_text(
+        _meal_text(meal) + "\n\n"
         f"Збережено. Сьогодні разом: {today['calories']:.0f} ккал\n"
         f"{_goal_line(user_id, today['calories'])}\n"
         "Помилився? /undo"
     )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "meal_weight")
+async def on_change_weight(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in pending_meals:
+        await callback.answer("Немає страви для зміни.", show_alert=True)
+        return
+
+    await state.set_state(EditWeight.waiting)
+    await callback.message.edit_reply_markup(reply_markup=None)  # прибираємо старі кнопки
+    await callback.message.answer("Напиши нову вагу в грамах, наприклад: 250")
+    await callback.answer()
+
+
+# Цей обробник має стояти вище за on_text, інакше on_text перехопить вагу
+@router.message(EditWeight.waiting, F.text)
+async def on_new_weight(message: Message, state: FSMContext):
+    meal = pending_meals.get(message.from_user.id)
+    if meal is None:
+        await state.clear()
+        await message.answer("Немає страви для зміни. Надішли фото ще раз.")
+        return
+
+    try:
+        new_weight = float(message.text.lower().replace("г", "").replace(",", ".").strip())
+    except ValueError:
+        await message.answer("Напиши число, наприклад: 250")
+        return
+    if not 1 <= new_weight <= 5000:
+        await message.answer("Вага має бути від 1 до 5000 г.")
+        return
+    if not meal.get("weight_g"):
+        await message.answer("Не можу перерахувати цю страву. Надішли фото ще раз.")
+        await state.clear()
+        return
+
+    # Пропорційно перераховуємо калорії, білки, жири й вуглеводи
+    k = new_weight / meal["weight_g"]
+    for field in ("calories", "protein", "fat", "carbs"):
+        meal[field] = round(meal[field] * k)
+    meal["weight_g"] = round(new_weight)
+
+    await state.clear()
+    await message.answer(
+        _meal_text(meal) + "\n\nЗберегти?",
+        reply_markup=_meal_keyboard(),
+    )
+
 
 @router.message(F.text & ~F.text.startswith("/"))
-async def on_text(message: Message):
+async def on_text(message: Message, state: FSMContext):
     text = message.text.strip()
     if len(text) > 300:
         await message.answer("Занадто довгий опис. Напиши коротше, наприклад: 200 г гречки з куркою")
@@ -284,14 +388,5 @@ async def on_text(message: Message):
         await status.edit_text("Не бачу тут їжі. Напиши, наприклад: 200 г гречки з куркою")
         return
 
-    user_id = message.from_user.id
-    db.add_meal(user_id, meal)
-    today = db.get_today_totals(user_id)
-    await status.edit_text(
-        f"{meal['dish']} (~{meal['weight_g']} г)\n"
-        f"Калорії: {meal['calories']} ккал\n"
-        f"Білки: {meal['protein']} г · Жири: {meal['fat']} г · Вуглеводи: {meal['carbs']} г\n\n"
-        f"Збережено. Сьогодні разом: {today['calories']:.0f} ккал\n"
-        f"{_goal_line(user_id, today['calories'])}\n"
-        "Помилився? /undo"
-    )
+    await state.clear()  # скидаємо очікування ваги, якщо воно було
+    await _offer_meal(status, message.from_user.id, meal)
