@@ -5,7 +5,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
 
 from bot import db
-from bot.vision import analyze_food
+from bot.vision import analyze_food, analyze_text
 
 router = Router()
 
@@ -91,6 +91,7 @@ async def cmd_start(message: Message):
 async def cmd_help(message: Message):
     await message.answer(
         "Сфотографуй тарілку зверху при доброму світлі й надішли сюди.\n\n"
+        "Або напиши текстом: 200 г гречки з куркою\n\n"
         "/today: підсумок за сьогодні\n"
         "/week: статистика за 7 днів\n"
         "/goal: розрахувати денну норму калорій\n"
@@ -250,6 +251,37 @@ async def on_photo(message: Message):
 
     if not meal.get("is_food"):
         await status.edit_text("Не бачу на фото їжі. Спробуй інше фото.")
+        return
+
+    user_id = message.from_user.id
+    db.add_meal(user_id, meal)
+    today = db.get_today_totals(user_id)
+    await status.edit_text(
+        f"{meal['dish']} (~{meal['weight_g']} г)\n"
+        f"Калорії: {meal['calories']} ккал\n"
+        f"Білки: {meal['protein']} г · Жири: {meal['fat']} г · Вуглеводи: {meal['carbs']} г\n\n"
+        f"Збережено. Сьогодні разом: {today['calories']:.0f} ккал\n"
+        f"{_goal_line(user_id, today['calories'])}\n"
+        "Помилився? /undo"
+    )
+
+@router.message(F.text & ~F.text.startswith("/"))
+async def on_text(message: Message):
+    text = message.text.strip()
+    if len(text) > 300:
+        await message.answer("Занадто довгий опис. Напиши коротше, наприклад: 200 г гречки з куркою")
+        return
+
+    status = await message.answer("Рахую…")
+    try:
+        meal = await analyze_text(text)
+    except Exception:
+        logging.exception("Помилка розпізнавання тексту")
+        await status.edit_text("Не вдалося порахувати. Спробуй ще раз через хвилину.")
+        return
+
+    if not meal.get("is_food"):
+        await status.edit_text("Не бачу тут їжі. Напиши, наприклад: 200 г гречки з куркою")
         return
 
     user_id = message.from_user.id
