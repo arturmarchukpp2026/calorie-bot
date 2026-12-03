@@ -75,3 +75,32 @@ async def analyze_food(image_bytes: bytes, mime_type: str = "image/jpeg") -> dic
                 continue
             raise
     raise last_error
+TEXT_PROMPT = """Ти дієтолог. Користувач описав текстом, що він з'їв. Визнач страву, оціни вагу порції в грамах (якщо вага вказана, використай її) і КБЖВ на всю порцію.
+Відповідай ЛИШЕ JSON такого вигляду, числа цілі:
+{"is_food": true, "dish": "назва українською", "weight_g": 250, "calories": 400, "protein": 20, "fat": 15, "carbs": 45}
+Якщо в тексті немає їжі, поверни {"is_food": false}.
+Опис: """
+
+
+async def analyze_text(description: str) -> dict:
+    """Те саме, що analyze_food, але за текстовим описом страви."""
+    last_error = None
+    for model in MODELS:
+        try:
+            response = await asyncio.wait_for(
+                _get_client().aio.models.generate_content(
+                    model=model,
+                    contents=[TEXT_PROMPT + description],
+                    config=types.GenerateContentConfig(response_mime_type="application/json"),
+                ),
+                timeout=TIMEOUT_SECONDS,
+            )
+            return _normalize(json.loads(response.text))
+        except asyncio.TimeoutError:
+            last_error = TimeoutError(f"{model} не відповіла вчасно")
+        except errors.APIError as e:
+            last_error = e
+            if e.code in (404, 429, 500, 503):
+                continue
+            raise
+    raise last_error
