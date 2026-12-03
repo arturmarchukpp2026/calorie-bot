@@ -2,7 +2,7 @@ import logging
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
-from aiogram.types import Message
+from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
 
 from bot import db
 from bot.vision import analyze_food
@@ -29,6 +29,20 @@ GOAL_HELP = (
 )
 
 WATER_GOAL_ML = 2000  # денна норма води
+
+# Головне меню (кнопки під полем вводу)
+BTN_TODAY = "📊 Сьогодні"
+BTN_WEEK = "📅 Тиждень"
+BTN_UNDO = "↩️ Скасувати останнє"
+BTN_HELP = "❓ Допомога"
+
+MENU = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_WEEK)],
+        [KeyboardButton(text=BTN_UNDO), KeyboardButton(text=BTN_HELP)],
+    ],
+    resize_keyboard=True,
+)
 
 
 def _plural(n: int, one: str, few: str, many: str) -> str:
@@ -68,7 +82,8 @@ def _water_line(user_id: int) -> str:
 async def cmd_start(message: Message):
     await message.answer(
         "Привіт! Надішли фото їжі: я порахую КБЖВ.\n"
-        "/help: допомога"
+        "/help: допомога",
+        reply_markup=MENU,
     )
 
 
@@ -199,6 +214,27 @@ async def cmd_today(message: Message):
         + _goal_line(user_id, t["calories"]) + "\n"
         + _water_line(user_id)
     )
+
+
+# Кнопки головного меню викликають ті самі обробники, що й команди
+@router.message(F.text == BTN_TODAY)
+async def btn_today(message: Message):
+    await cmd_today(message)
+
+
+@router.message(F.text == BTN_WEEK)
+async def btn_week(message: Message):
+    await cmd_week(message)
+
+
+@router.message(F.text == BTN_UNDO)
+async def btn_undo(message: Message):
+    await cmd_undo(message)
+
+
+@router.message(F.text == BTN_HELP)
+async def btn_help(message: Message):
+    await cmd_help(message)
 
 
 @router.message(F.photo)
